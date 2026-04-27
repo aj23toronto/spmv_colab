@@ -1,0 +1,414 @@
+\documentclass[12pt,a4paper]{article}
+\renewcommand{\baselinestretch}{1.5} 
+
+\usepackage[latin1]{inputenc}
+\usepackage{amsmath,amsfonts,amssymb}
+\usepackage{algorithm} 
+\usepackage{algpseudocode} 
+\usepackage{graphicx}
+\usepackage{geometry}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage[hyphens]{url}
+
+\geometry{
+    left=2.5cm,
+    right=2.5cm,
+    top=2.5cm,
+    bottom=3cm,
+}
+
+\graphicspath{{./images/}}
+
+\begin{document}
+
+\input{titlepage}
+
+\pagenumbering{gobble}
+\renewcommand*\contentsname{Table of Contents}
+\tableofcontents
+\newpage
+\listoffigures
+\newpage
+\listoftables
+\newpage
+\pagenumbering{arabic}
+
+%--------------------------------------------------
+
+\section{Introduction}
+
+\subsection{Background}
+Sparse matrices arise in various real-world applications such as scientific
+simulations, graph analytics, and machine learning. These matrices contain a
+large proportion of zero elements, making dense storage inefficient in both
+memory usage and computational cost \cite{langr2015evaluation}.
+
+To address this inefficiency, compressed storage formats such as Compressed
+Sparse Row (CSR) are used. CSR stores only non-zero elements along with their
+column indices and row pointers, significantly reducing memory footprint and
+improving computational throughput. Sparse matrix computations are a central
+topic in high-performance computing research \cite{kirk2016programming}.
+
+\subsection{Problem Statement}
+Sparse Matrix-Vector Multiplication (SpMV) is a fundamental kernel in many
+numerical algorithms, including iterative solvers, graph traversal, and neural
+network inference. The challenge lies in performing this computation efficiently
+while handling irregular memory access patterns and exploiting shared-memory
+parallelism.
+
+This project compares serial and OpenMP-parallel implementations of CSR-based
+SpMV on a synthetically generated sparse matrix, measuring execution time,
+speedup, and parallel efficiency across increasing thread counts.
+
+\subsection{Objectives}
+\begin{itemize}
+    \item To implement a CSR-based sparse matrix representation with a
+          reproducible random generator.
+    \item To perform and benchmark a serial SpMV kernel as a baseline.
+    \item To implement a parallel SpMV kernel using OpenMP with static
+          scheduling.
+    \item To analyze performance using execution time, speedup, efficiency,
+          and maximum absolute error.
+\end{itemize}
+
+%--------------------------------------------------
+
+\newpage
+\section{Literature Review}
+
+\begin{longtable}{|p{3cm}|p{3cm}|p{3cm}|p{3.5cm}|}
+\caption{Summary of Related Work}
+\label{tab:litreview}
+\\
+\hline
+\textbf{Concept} & \textbf{Technique} & \textbf{Contribution} &
+\textbf{Limitation} \\
+\hline
+\endfirsthead
+\hline
+\textbf{Concept} & \textbf{Technique} & \textbf{Contribution} &
+\textbf{Limitation} \\
+\hline
+\endhead
+
+Sparse Matrix Storage \cite{langr2015evaluation} &
+CSR, CSC, COO formats &
+Efficient memory utilization; CSR identified as most robust general-purpose
+format &
+Performance is input-dependent; no single format dominates all cases \\
+
+\hline
+Parallel SpMV \cite{bulucc2009parallel} &
+Compressed Sparse Blocks (CSB) &
+Near-linear speedup on multi-core via 2-D cache blocking; supports $Ax$
+and $A^Tx$ &
+Blocking construction overhead; less effective for highly irregular patterns \\
+
+\hline
+Memory Roofline Model \cite{williams2009roofline} &
+Empirical bandwidth and FLOP measurement &
+Explains why memory-bound kernels like SpMV cannot fully exploit compute
+resources &
+Does not directly model load imbalance from variable row lengths \\
+
+\hline
+GPU SpMV \cite{kirk2016programming} &
+CUDA, shared memory, warp-level parallelism &
+Demonstrates massive throughput gains over CPU; motivates CPU baseline studies &
+GPU techniques are not directly portable to shared-memory CPU environments \\
+
+\hline
+\end{longtable}
+
+%--------------------------------------------------
+
+\newpage
+\section{Research Gaps}
+
+Based on the literature reviewed, the following gaps are relevant to this
+project:
+
+\begin{itemize}
+    \item \textit{\textbf{Practical CPU Scalability Analysis}}: Most published
+    works focus on GPU acceleration or theoretical models. Empirical
+    shared-memory OpenMP scaling behaviour for CSR SpMV at moderate matrix
+    sizes is less systematically documented.
+
+    \item \textit{\textbf{Efficiency vs.\ Thread Count Trade-off}}: Real
+    systems exhibit efficiency degradation due to memory bus contention. The
+    breakeven point at which adding more threads no longer helps is rarely
+    characterised for uniform-density random matrices.
+
+    \item \textit{\textbf{Reproducibility of Benchmarks}}: Many studies use
+    proprietary matrix datasets. Using a seeded pseudo-random CSR generator
+    allows fully reproducible benchmarks that isolate the effect of thread
+    count from matrix structure.
+\end{itemize}
+
+%--------------------------------------------------
+
+\newpage
+\section{Problem Formulation}
+
+Let $A \in \mathbb{R}^{m \times n}$ be a sparse matrix stored in CSR format,
+and let $\mathbf{x} \in \mathbb{R}^{n}$ be a dense input vector. The SpMV
+kernel computes $\mathbf{y} = A\mathbf{x}$, where each output element is:
+
+\begin{equation}
+    y_i = \sum_{j \in \mathcal{N}(i)} A_{ij} \cdot x_j,
+    \quad i = 1, 2, \ldots, m
+\end{equation}
+
+where $\mathcal{N}(i)$ denotes the set of column indices with non-zero entries
+in row $i$.
+
+Speedup and parallel efficiency are defined respectively as:
+
+\begin{equation}
+    S(p) = \frac{T_{\text{serial}}}{T_{\text{parallel}}(p)}
+\end{equation}
+
+\begin{equation}
+    E(p) = \frac{S(p)}{p}
+\end{equation}
+
+The theoretical upper bound from Amdahl's Law, for a parallelisable
+fraction $f \approx 0.99$, is:
+
+\begin{equation}
+    S_{\max}(p) = \frac{1}{(1-f) + \dfrac{f}{p}}
+\end{equation}
+
+giving $S_{\max}(8) \approx 7.4\times$, which serves as the ideal reference
+against which measured speedup is compared.
+
+%--------------------------------------------------
+
+\newpage
+\section{Methodology}
+
+\subsection{CSR Matrix Representation}
+The sparse matrix is represented using CSR format consisting of three arrays:
+\begin{itemize}
+    \item \textbf{row\_ptr}: starting index of each row's non-zeros
+          (size $m+1$)
+    \item \textbf{col\_idx}: column indices of non-zero elements (size $nnz$)
+    \item \textbf{values}: corresponding non-zero floating-point values
+          (size $nnz$)
+\end{itemize}
+
+The matrix is generated using a seeded Mersenne Twister
+(\texttt{std::mt19937}, seed = 42). For each row, exactly 16 distinct column
+indices are selected at random, sorted, and assigned uniform random values
+from $[-1, 1]$. This uniform sparsity pattern eliminates load imbalance as a
+variable, isolating memory-bandwidth effects.
+
+\subsection{Serial SpMV Algorithm}
+
+\begin{algorithm}
+\caption{Serial CSR SpMV}
+\begin{algorithmic}[1]
+\For{each row $i = 0$ to $m-1$}
+    \State $sum \leftarrow 0$
+    \For{$j = row\_ptr[i]$ to $row\_ptr[i+1]-1$}
+        \State $sum \mathrel{+}= values[j] \times x[col\_idx[j]]$
+    \EndFor
+    \State $y[i] \leftarrow sum$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Parallel Implementation (OpenMP)}
+The outer row loop is parallelised with a single OpenMP pragma:
+
+\begin{verbatim}
+#pragma omp parallel for schedule(static)
+\end{verbatim}
+
+Static scheduling divides the $m = 8000$ rows into equal contiguous blocks,
+assigning $m/p$ rows to each of the $p$ threads. Because each row $i$ writes
+exclusively to $y[i]$, no data races occur and no synchronisation is required
+inside the loop body.
+
+\subsection{Mathematical Kernel}
+
+\[
+y[i] = \sum_{j=row\_ptr[i]}^{row\_ptr[i+1]-1} values[j] \cdot x[col\_idx[j]]
+\]
+
+\subsection{Benchmarking Protocol}
+Timing uses \texttt{std::chrono::steady\_clock}. Each thread configuration is
+executed 10 times and the minimum elapsed time is recorded, reducing the
+influence of OS scheduling jitter and cache warm-up.
+
+\subsection{Correctness Validation}
+After each parallel run, the maximum absolute difference between
+$\mathbf{y}_{\text{serial}}$ and $\mathbf{y}_{\text{parallel}}$ is computed:
+
+\begin{equation}
+    \epsilon_{\max} = \max_{i} \left| y^{\text{serial}}_i
+    - y^{\text{parallel}}_i \right|
+\end{equation}
+
+A result of $\epsilon_{\max} = 0$ confirms numerical equivalence.
+
+%--------------------------------------------------
+
+\newpage
+\section{Datasets}
+
+\begin{longtable}{|p{3.5cm}|p{7cm}|p{2.5cm}|}
+\caption{Experimental Dataset}
+\label{tab:dataset}
+\\
+\hline
+\textbf{Parameter} & \textbf{Description} & \textbf{Value} \\
+\hline
+\endfirsthead
+\hline
+\textbf{Parameter} & \textbf{Description} & \textbf{Value} \\
+\hline
+\endhead
+
+Matrix Dimensions    & Rows $\times$ Columns                         & $8000 \times 8000$ \\
+\hline
+Non-zeros per Row    & Uniform across all rows                       & 16 \\
+\hline
+Total Non-zeros      & $8000 \times 16$                              & 128,000 \\
+\hline
+Data Type            & Double-precision floating point               & \texttt{double} \\
+\hline
+Random Seed          & Mersenne Twister seed for reproducibility     & 42 \\
+\hline
+Repetitions          & Runs per configuration (best time kept)       & 10 \\
+\hline
+Thread Counts        & Powers of 2 up to max available               & 1, 2, 4, 8 \\
+\hline
+Scheduling           & OpenMP loop scheduling policy                 & \texttt{static} \\
+\hline
+
+\end{longtable}
+
+%--------------------------------------------------
+
+\newpage
+\section{Results and Discussion}
+
+\subsection{Performance Metrics}
+The following metrics are recorded for each thread count:
+\begin{itemize}
+    \item Execution time in milliseconds (serial and parallel)
+    \item Speedup $S(p)$
+    \item Parallel efficiency $E(p)$
+    \item Maximum absolute error $\epsilon_{\max}$
+\end{itemize}
+
+\subsection{Experimental Results}
+
+\begin{table}[h]
+\centering
+\caption{Performance Comparison Across Thread Counts}
+\label{tab:results}
+\begin{tabular}{|c|c|c|c|c|c|}
+\hline
+\textbf{Threads} & \textbf{Serial (ms)} & \textbf{Parallel (ms)} &
+\textbf{Speedup} & \textbf{Efficiency} & \textbf{Error} \\
+\hline
+1 & 0.0534 & 0.0551 & 0.97 & 0.970 & 0.000000 \\
+2 & 0.0534 & 0.0353 & 1.51 & 0.755 & 0.000000 \\
+4 & 0.0534 & 0.0241 & 2.21 & 0.553 & 0.000000 \\
+8 & 0.0534 & 0.0438 & 1.21 & 0.151 & 0.000000 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Speedup Graph}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.8\textwidth]{graph.png}
+\caption{Speedup vs.\ Number of Threads}
+\label{fig:speedup}
+\end{figure}
+
+As shown in Figure \ref{fig:speedup}, speedup improves up to 4 threads and
+then degrades at 8 threads due to thread management overhead and memory
+contention.
+
+\subsection{Analysis}
+
+\begin{itemize}
+    \item \textit{\textbf{Correctness}}: $\epsilon_{\max} = 0$ across all
+    configurations confirms that static row partitioning produces numerically
+    identical results to the serial kernel. No race conditions exist because
+    each thread writes to a disjoint segment of $\mathbf{y}$.
+
+    \item \textit{\textbf{Peak Speedup at 4 Threads}}: The best measured
+    speedup of $2.21\times$ occurs at 4 threads, which is significantly below
+    the Amdahl ideal of $\approx 3.9\times$. The gap is explained by the
+    memory-bandwidth bound nature of SpMV: irregular accesses to
+    $\mathbf{x}[col\_idx[j]]$ generate frequent cache misses, stalling
+    threads regardless of their count \cite{williams2009roofline}.
+
+    \item \textit{\textbf{Performance Degradation at 8 Threads}}: Speedup
+    drops from $2.21\times$ at 4 threads to $1.21\times$ at 8 threads.
+    This reversal indicates that thread creation and synchronisation overhead,
+    combined with saturated memory bandwidth, outweighs any additional
+    parallelism benefit.
+
+    \item \textit{\textbf{Efficiency Trend}}: Efficiency falls from 0.97 at
+    1 thread to 0.15 at 8 threads. This steep decline is consistent with
+    memory-bandwidth saturation, as predicted by the Roofline
+    model \cite{williams2009roofline}.
+\end{itemize}
+
+\subsection{Discussion}
+
+The results confirm that parallel performance is not solely a function of thread count but is heavily influenced by memory hierarchy and system architecture. CSR-based SpMV is inherently irregular computation: column-index indirection in $x[col\_idx[j]]$ prevents hardware prefetchers from predicting patterns, resulting in frequent last-level cache misses.
+
+As thread count increases, the aggregate memory bandwidth demand grows.
+Once this demand saturates the memory controller, additional threads introduce
+overhead without contributing useful work, explaining the observed degradation
+at 8 threads \cite{bulucc2009parallel}.
+
+Optimal performance is therefore achieved at a moderate thread count where
+parallelism benefit outweighs synchronisation and bandwidth costs.
+
+\subsection{Directions for Further Optimisation}
+\begin{itemize}
+    \item \textit{\textbf{Cache Blocking}}: Restructuring the matrix into
+    Compressed Sparse Blocks (CSB) improves reuse of $\mathbf{x}$,
+    reducing cache-miss pressure \cite{bulucc2009parallel}.
+    \item \textit{\textbf{NUMA-Aware Allocation}}: Binding threads to NUMA
+    nodes and allocating local memory reduces remote-access latency on
+    multi-socket systems.
+    \item \textit{\textbf{Dynamic Scheduling}}: For non-uniform sparsity,
+    \texttt{schedule(dynamic)} reduces load imbalance at the cost of
+    higher scheduling overhead.
+\end{itemize}
+
+%--------------------------------------------------
+
+\newpage
+\section{Conclusion}
+
+This project demonstrates that OpenMP-based parallelisation of CSR SpMV
+yields measurable performance gains up to a moderate thread count. The
+implementation achieves a peak speedup of $2.21\times$ at 4 threads, with
+zero numerical error across all configurations, confirming correctness of the
+parallel partitioning strategy.
+
+However, performance degrades beyond 4 threads due to memory-bandwidth
+saturation and thread management overhead, highlighting that SpMV is a
+memory-bound rather than compute-bound kernel. Future work should explore
+cache-blocking formats, SIMD vectorisation, and NUMA-aware memory allocation
+to push performance closer to the theoretical bandwidth limit.
+
+%--------------------------------------------------
+
+\addcontentsline{toc}{section}{References}
+\bibliographystyle{IEEEtran}
+\bibliography{mybib}
+
+\end{document}
